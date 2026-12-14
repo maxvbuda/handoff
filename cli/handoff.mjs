@@ -87,12 +87,50 @@ function lidTip() {
 // runs: it ends once no `handoff start` or `handoff host` is left, or when the battery is at 10% (and then the Mac
 // sleeps, as LidWake does). A session you started yourself is left alone. Our own exit stops it right away
 // (lidwake stop: sleep is allowed again, nothing else), so quitting at your desk doesn't put the Mac to sleep.
+// The LidWake extra is a clone of its repo, so it follows LidWake's updates: once a day, when a chat or host
+// starts, Handoff pulls it, and whenever the clone is newer than what's installed it runs LidWake's installer
+// again. That asks for your Mac password (LidWake installs into /usr/local), so only at a terminal and never
+// during a LidWake session (it restarts LidWake's server); otherwise it just says an update is ready.
+const LIDWAKE = '/usr/local/bin/lidwake'
+const LIDWAKE_REPO = 'https://github.com/aaryanbindage/Lidwake.git'
+const LIDWAKE_SRC = path.join(DIR, 'lidwake') // a clone of LIDWAKE_REPO
+const LIDWAKE_PULLED = path.join(DIR, 'lidwake-pulled') // its mtime: the last pull
+// Brings the clone to the repo's latest commit, even if its history was rewritten. Throws on failure.
+function pullLidwake(timeout = 60000) {
+  const git = args => execFileSync('git', ['-C', LIDWAKE_SRC, ...args], { stdio: ['ignore', 'pipe', 'pipe'], timeout })
+  git(['fetch', '--quiet', '--depth', '1', LIDWAKE_REPO, 'HEAD'])
+  git(['reset', '--quiet', '--hard', 'FETCH_HEAD'])
+  git(['clean', '--quiet', '-fdx'])
+  fs.writeFileSync(LIDWAKE_PULLED, '')
+}
+function updateLidwake() {
+  if (process.platform !== 'darwin' || extras().lidwake !== true || !fs.existsSync(path.join(LIDWAKE_SRC, '.git'))) return
+  let pulled = 0
+  try { pulled = fs.statSync(LIDWAKE_PULLED).mtimeMs } catch {}
+  if (Date.now() - pulled > 24 * 3600e3) try { pullLidwake(20000) } catch {} // offline or slow: next time
+  let head = '', installed = ''
+  try { head = execFileSync('git', ['-C', LIDWAKE_SRC, 'rev-parse', 'HEAD'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim() } catch { return }
+  try { installed = fs.readFileSync('/usr/local/share/lidwake/version', 'utf8').trim() } catch {}
+  if (!head || installed === head) return
+  let active = false
+  try { active = execFileSync(LIDWAKE, ['status', '--short'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 5000 }).startsWith('active') } catch {}
+  if (active || !process.stdin.isTTY) {
+    console.log(`A LidWake update is ready (${head.slice(0, 7)}). Install it with: handoff extras install lidwake\n`)
+    return
+  }
+  console.log(`Updating LidWake to ${head.slice(0, 7)} (its installer may ask for your Mac password)...`)
+  try { execFileSync('bash', [path.join(LIDWAKE_SRC, 'install.sh')], { stdio: 'inherit', cwd: LIDWAKE_SRC, env: { ...process.env, LIDWAKE_UPDATE: '1' } }) }
+  catch { console.error('LidWake did not update (see above); the version you have keeps working.') }
+  console.log()
+}
+
 const HANDOFF_RUNNING = 'node .*handoff(\\.mjs)? (start|host)' // doesn't match itself, so it's safe in lidwake's --cmd
 let lidAwakeState
 function lidAwake() {
   if (lidAwakeState !== undefined) return lidAwakeState
   lidAwakeState = false
   if (process.platform !== 'darwin' || extras().lidwake !== true || !macBook()) return false
+  updateLidwake()
   const ours = path.join(DIR, 'lidwake-session')
   const lw = args => execFileSync('lidwake', args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 15000 })
   const session = () => { try { const j = JSON.parse(lw(['status', '--json'])); return j.active ? String(j.started) : '' } catch { return null } }
@@ -102,8 +140,9 @@ function lidAwake() {
   if (!now) {
     try { lw(['start', '--cmd', `! pgrep -qf '${HANDOFF_RUNNING}'`, '--battery', '10', '--max', '0', '-b']) } catch { return false }
     fs.writeFileSync(ours, session() || '') // which session is ours: its start time
-    console.log('LidWake is on: you can close the lid. It stops when Handoff does, or at 10% battery.\n')
-  } else if (!isOurs()) return (lidAwakeState = true) // yours: yours to stop
+    console.log('LidWake is on: you can close the lid. It stops when Handoff does, or at 10% battery; before that, at\n' +
+      `${LOW_AT}%, Claude saves its work and reports to your watch. Check on it from your phone: lidwake remote\n`)
+  } else if (!isOurs()) { watchBattery(); return (lidAwakeState = true) } // yours: yours to stop
   process.on('exit', () => {
     let others = []
     try { others = execFileSync('pgrep', ['-f', HANDOFF_RUNNING], { encoding: 'utf8' }).split('\n').filter(p => p && Number(p) !== process.pid) } catch {}
@@ -113,7 +152,38 @@ function lidAwake() {
   })
   // So Ctrl+C runs that too (host has its own handlers, which exit).
   setImmediate(() => { for (const sig of ['SIGINT', 'SIGTERM', 'SIGHUP']) if (!process.listenerCount(sig)) process.on(sig, () => process.exit(128 + os.constants.signals[sig])) })
+  watchBattery()
   return (lidAwakeState = true)
+}
+
+// Low battery: LidWake lets the Mac sleep at 10%, which would cut Claude off mid-note. At LOW_AT% (on battery,
+// during a LidWake session) this writes LOW_BATTERY and touches it each minute while it stays low; the Handoff
+// server in each chat sees it and tells Claude to save its work and report to the watch (server/handoff.mjs,
+// warnLowBattery). The server runs no programs itself, so the check lives here. Charging clears it.
+const LOW_BATTERY = path.join(DIR, 'low-battery')
+const LOW_AT = Number(process.env.CLAUDE_WATCH_NOTES_LOW_BATTERY) || 15
+const lowNow = () => { try { return Date.now() - fs.statSync(LOW_BATTERY).mtimeMs < 3 * 60_000 ? JSON.parse(fs.readFileSync(LOW_BATTERY, 'utf8')) : null } catch { return null } }
+let batteryTimer
+function watchBattery() {
+  if (batteryTimer) return
+  const check = () => {
+    let batt = ''
+    try { batt = execFileSync('pmset', ['-g', 'batt'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 5000 }) } catch { return }
+    const pct = Number(/(\d+)%/.exec(batt)?.[1])
+    const draining = batt.includes("'Battery Power'")
+    if (!draining || !(pct <= LOW_AT + 2)) { fs.rmSync(LOW_BATTERY, { force: true }); return } // charging, or comfortably above: a new spell next time
+    if (pct > LOW_AT) return
+    let active = false
+    try { active = execFileSync('lidwake', ['status', '--short'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 5000 }).startsWith('active') } catch {}
+    if (!active) return
+    // Nothing printed: under `handoff start` this terminal belongs to Claude Code.
+    let spell = null
+    try { spell = JSON.parse(fs.readFileSync(LOW_BATTERY, 'utf8')).ts } catch {}
+    try { writeAtomic(LOW_BATTERY, JSON.stringify({ pct, ts: spell || new Date().toISOString() })) } catch {} // same spell: same ts, so chats warn once
+  }
+  check()
+  batteryTimer = setInterval(check, 60_000)
+  batteryTimer.unref()
 }
 
 // Transcribing recordings from the watch (server/relay.mjs transcribe) needs whisper-cpp and a speech
@@ -752,7 +822,9 @@ function host(root) {
       'a summary (plain text, shown in full on their watch; for a question, the whole answer), optionally a suggestion (the next prompt they would likely send)' +
       (n.shots === false ? ' (they turned screenshots off on the watch: no image). ' : ' and, if it changed something ') +
       (n.shots === false ? '' : 'they can look at, image: the path of a small screenshot of it (PNG or JPEG under 300 KB), or of an MP4 clip if it moves (ffmpeg -y -t 6 -i VIDEO -vf "fps=30,scale=480:-2" -c:v libx264 -pix_fmt yuv420p -c:a aac -b:a 64k -movflags +faststart CLIP.mp4; if the watch can\'t play videos, watch_note_done says to send a GIF instead). ') +
-      'If you reach a real choice only they can make, you may ask once with watch_ask (they tap an answer on the watch).'
+      'If you reach a real choice only they can make, you may ask once with watch_ask (they tap an answer on the watch).' +
+      (lowNow() ? `\n\nThe Mac's battery is at ${lowNow().pct}%, and LidWake lets it sleep at 10%, which would stop you mid-task. ` +
+        'Keep this short, or save your work (commit it if this is a git repo) and call watch_note_done with what is left before then.' : '')
     const args = ['-p', '--permission-mode', 'auto', '--output-format', 'stream-json', '--verbose',
       ...mcpArgs(n), '--allowedTools', 'mcp__handoff__watch_note_done', 'mcp__handoff__watch_ask', ...(screenOn() && n.screen !== false ? SCREEN_TOOLS : []),
       ...(chat.started ? ['--resume', chat.session] : ['--session-id', chat.session])]
@@ -1259,7 +1331,8 @@ function screenControl(sub, arg) {
 //   screen     Handoff's own screen tools (mcp__screen__*), for chats Handoff opens
 //   deskhand   Karam Lamba's Deskhand as the `computer` tool, in every Claude Code chat
 //   cover      a fake lock screen: the Mac never really locks, so Claude can still use the screen
-//   lidwake    LidWake (github.com/aaryanbindage/Lidwake): keeps the Mac running with the lid closed
+//   lidwake    LidWake (github.com/aaryanbindage/Lidwake): keeps the Mac running with the lid closed.
+//              Not bundled: it's cloned from its own repo and kept up to date (see updateLidwake).
 function extrasCommand(sub, name, ...args) {
   const NAMES = ['screen', 'deskhand', 'cover', 'lidwake', 'whisper']
   const src = file => fileURLToPath(new URL(`../extras/${file}`, import.meta.url))
@@ -1269,7 +1342,6 @@ function extrasCommand(sub, name, ...args) {
   const COVER_PLIST = path.join(os.homedir(), 'Library', 'LaunchAgents', `${COVER_LABEL}.plist`)
   const LIFT = `"${COVER}" lift 120`
   const LIFT_TOOLS = 'mcp__computer__computer|mcp__screen__.*|Bash' // Bash: only screencapture lifts it (cover lift checks)
-  const LIDWAKE = '/usr/local/bin/lidwake'
   const saveExtras = more => {
     fs.mkdirSync(DIR, { recursive: true, mode: 0o700 })
     const next = { ...extras(), ...more }
@@ -1278,6 +1350,20 @@ function extrasCommand(sub, name, ...args) {
   }
   const sh = (file, argv, opts = {}) => { try { return execFileSync(file, argv, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], ...opts }) } catch { return null } }
   const mac = () => { if (process.platform !== 'darwin') { console.error('The extras only work on a Mac.'); process.exit(1) } }
+  // LidWake's current version from its own repo: cloned the first time, pulled after that.
+  const lidwakeSource = () => {
+    if (!sh('git', ['--version'])) { console.error('LidWake needs git: run xcode-select --install, then try again.'); process.exit(1) }
+    try {
+      if (fs.existsSync(path.join(LIDWAKE_SRC, '.git'))) pullLidwake()
+      else {
+        fs.mkdirSync(DIR, { recursive: true, mode: 0o700 })
+        fs.rmSync(LIDWAKE_SRC, { recursive: true, force: true })
+        execFileSync('git', ['clone', '--quiet', '--depth', '1', LIDWAKE_REPO, LIDWAKE_SRC], { stdio: 'inherit' })
+        fs.writeFileSync(LIDWAKE_PULLED, '')
+      }
+    } catch (e) { console.error(`Couldn't get LidWake from ${LIDWAKE_REPO}: ${String(e.stderr || e.message).trim()}`); process.exit(1) }
+    return LIDWAKE_SRC
+  }
 
   // ~/.claude/settings.json: the permission and hook these extras need, added and taken away again.
   const SETTINGS = path.join(os.homedir(), '.claude', 'settings.json')
@@ -1399,18 +1485,17 @@ function extrasCommand(sub, name, ...args) {
     },
     lidwake() {
       mac()
-      if (fs.existsSync(LIDWAKE)) {
+      // Installed some other way: leave it be. Installed by us: pull the latest and run its installer again.
+      if (fs.existsSync(LIDWAKE) && !fs.existsSync(path.join(LIDWAKE_SRC, '.git'))) {
         saveExtras({ lidwake: true })
         console.log(`LidWake is already installed (${LIDWAKE}). Handoff now starts it while a chat or host runs on battery-powered\n` +
           'MacBooks, until Handoff stops or the battery is at 10%.')
         return
       }
-      // install.sh builds next to itself, and the package folder may not be writable: run it from a copy.
-      const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'lidwake-'))
-      fs.cpSync(src('lidwake'), tmp, { recursive: true })
-      try { execFileSync('bash', [path.join(tmp, 'install.sh')], { stdio: 'inherit', cwd: tmp }) }
+      const update = fs.existsSync(LIDWAKE) // ours already, so this is an update: install.sh keeps its settings and stays quiet
+      const dir = lidwakeSource()
+      try { execFileSync('bash', [path.join(dir, 'install.sh')], { stdio: 'inherit', cwd: dir, env: update ? { ...process.env, LIDWAKE_UPDATE: '1' } : process.env }) }
       catch { console.error('LidWake did not install (see above).'); process.exit(1) }
-      finally { fs.rmSync(tmp, { recursive: true, force: true }) }
       sh(LIDWAKE, ['claude-hook', '--install'], { stdio: 'inherit' })
       saveExtras({ lidwake: true })
       console.log('\nLidWake keeps the Mac running with the lid closed. Handoff starts it while a chat or host runs, until\n' +
@@ -1443,8 +1528,10 @@ function extrasCommand(sub, name, ...args) {
     lidwake() {
       mac()
       saveExtras({ lidwake: undefined })
-      if (!fs.existsSync(LIDWAKE)) { console.log('LidWake is not installed.'); return }
-      execFileSync('bash', [src('lidwake/uninstall.sh')], { stdio: 'inherit' })
+      if (!fs.existsSync(LIDWAKE)) { fs.rmSync(LIDWAKE_SRC, { recursive: true, force: true }); console.log('LidWake is not installed.'); return }
+      execFileSync('bash', [path.join(lidwakeSource(), 'uninstall.sh')], { stdio: 'inherit' })
+      fs.rmSync(LIDWAKE_SRC, { recursive: true, force: true })
+      fs.rmSync(LIDWAKE_PULLED, { force: true })
     },
   }
 
