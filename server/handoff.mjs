@@ -16,11 +16,13 @@ import crypto from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
 import { computerName, which } from '../cli/platform.mjs'
-import { CONFIG, DIR, NOTES, RELAY, claimLost, keepRunning, readNotes, flushOutbox, queueBack, ownRelay, currentClaim, events, noteFile, open, readConfig, RESCUED, housekeeping, mediaKind, reclaim, runDueSchedules, saveNote, saveSchedules, seal, sendRecapIfDue, tryClaim, writeAtomic } from './relay.mjs'
+import { CONFIG, DIR, NOTES, RELAY, claimLost, keepRunning, readNotes, flushOutbox, queueBack, ownRelay, currentClaim, events, fetch, noteFile, open, readConfig, RESCUED, housekeeping, mediaKind, reclaim, runDueSchedules, saveNote, saveSchedules, seal, sendRecapIfDue, tryClaim, writeAtomic } from './relay.mjs'
 
 const CURSOR = path.join(DIR, 'cursor')
 
 // ---------- pair ----------
+// `handoff host` pairs on its way to hosting, so there's nothing to run next.
+const NEXT = process.env.CLAUDE_WATCH_NOTES_HOSTING ? '\n' : '\n\n  Next: handoff start\n'
 // Code -> (pairing key, pairing topic) via HKDF. The watch derives the same pair,
 // posts its freshly generated topic+key sealed with the pairing key, and waits for our ack.
 // The watch shows the code and the user types it here; Hand-Off 1.0 works the other way around
@@ -79,7 +81,7 @@ if (process.argv[2] === 'pair' && process.argv[3] === '--nearby') {
         fs.mkdirSync(DIR, { recursive: true, mode: 0o700 })
         writeAtomic(CONFIG, JSON.stringify({ topicURL, key: p.key }, null, 2), 0o600)
         res.writeHead(200, { 'content-type': 'text/plain' }).end(seal(own ? { ack: p.n, relay: own } : { ack: p.n }, key))
-        console.log(`  Paired${own ? `, through your own relay (${own})` : ''}. Running Claude Code sessions pick this up automatically.\n\n  Next: handoff start\n`)
+        console.log(`  Paired${own ? `, through your own relay (${own})` : ''}. Running Claude Code sessions pick this up automatically.${NEXT}`)
         setTimeout(() => process.exit(0), 500)
         return
       }
@@ -168,7 +170,7 @@ if (process.argv[2] === 'pair' && process.argv[3] === '--lobby') {
     rl.close()
     spawn(process.execPath, [process.argv[1], 'pair', code], { stdio: 'inherit' }).on('exit', c => process.exit(c ?? 1))
   })
-  rl.on('SIGINT', () => done(1))
+  rl.on('SIGINT', () => done(130))
 
   setTimeout(() => { say('  Timed out. Run handoff pair again.'); done(1) }, Number(process.env.CLAUDE_WATCH_NOTES_PAIR_TIMEOUT_MS) || 600_000)
   if (lobby) {
@@ -207,7 +209,7 @@ if (process.argv[2] === 'pair' && process.argv[3] === '--lobby') {
               if (!await send({ ack: picked.id, box: seal(own ? { ack: p.n, relay: own } : { ack: p.n }, picked.key) })) { say("  Couldn't answer the watch. Try again."); continue }
               fs.mkdirSync(DIR, { recursive: true, mode: 0o700 })
               writeAtomic(CONFIG, JSON.stringify({ topicURL, key: p.key }, null, 2), 0o600)
-              say(`  Paired${own ? `, through your own relay (${own})` : ''}. Running Claude Code sessions pick this up automatically.\n\n  Next: handoff start\n`)
+              say(`  Paired${own ? `, through your own relay (${own})` : ''}. Running Claude Code sessions pick this up automatically.${NEXT}`)
               return done(0)
             }
           }
@@ -261,7 +263,7 @@ if (process.argv[2] === 'pair') {
       }
       fs.mkdirSync(DIR, { recursive: true, mode: 0o700 })
       writeAtomic(CONFIG, JSON.stringify({ topicURL, key: p.key }, null, 2), 0o600)
-      console.log(`  Paired${own ? `, through your own relay (${own})` : ''}. Running Claude Code sessions pick this up automatically.\n\n  Next: handoff start\n`)
+      console.log(`  Paired${own ? `, through your own relay (${own})` : ''}. Running Claude Code sessions pick this up automatically.${NEXT}`)
       if (ownRelay() && !own) console.log(p.moves === true
         ? `  Your own relay (${ownRelay()}) didn't answer, so this pairing uses ntfy.sh. Check it with: handoff relay status\n`
         : '  This watch app is too old for your own relay, so it uses ntfy.sh. Update Hand-Off and pair again.\n')

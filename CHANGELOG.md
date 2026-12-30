@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- **`handoff host` does the whole setup:** it starts your own relay (installing zrok with Homebrew and asking for your zrok token if needed), pairs your watch if it isn't paired, or offers to move it to the relay, and then hosts. No more `zrok enable`, `handoff relay setup` and `handoff pair` by hand. A no is remembered, and if the relay can't be set up it hosts through ntfy.sh.
+- **Fixed: "doesn't answer" for every relay with Homebrew's Node:** when OpenSSL's list of trusted certificates is missing, Node refuses every https connection, so neither ntfy.sh nor your own relay seemed to answer. Handoff now falls back to the certificates built into Node (22.19, 24.5 or newer).
+- `handoff doctor` says why a relay doesn't answer.
+- `handoff relay off` keeps your relay's name, so setting it up again gives the same address.
+
 ## Hand-Off 1.5.1 (Apple Watch and Pixel Watch)
 
 - **The summary under the screenshot too:** when Claude sends a screenshot or clip with a note, its summary shows right under the picture, so you don't have to scroll down to the note to read it.

@@ -5,6 +5,7 @@ import { spawn, spawnSync } from 'node:child_process'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import tls from 'node:tls'
 import { test } from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { cmdScript, claudeCommand, computerName, findProcesses, keepAwake, which, WINDOWS } from '../cli/platform.mjs'
@@ -173,4 +174,18 @@ out.push(readNotes().map(n => n.id).join())
 console.log(out.join('|'))`
   const r = spawnSync(process.execPath, ['--input-type=module', '-e', script], { encoding: 'utf8', env: { ...process.env, CLAUDE_WATCH_NOTES_DIR: dir } })
   assert.equal(r.stdout.trim(), 'new|new|sent|A:done,B:new|A', r.stderr)
+})
+
+test('fetch trusts the certificates built into Node when the usual list is missing, and only then', { skip: !tls.setDefaultCACertificates }, async () => {
+  const { relayProblem } = await import('../server/relay.mjs')
+  const real = globalThis.fetch, before = tls.getCACertificates('default')
+  const failing = code => { let n = 0; globalThis.fetch = async () => { if (n++) return { ok: true }; throw Object.assign(new TypeError('fetch failed'), { cause: { code } }) } }
+  try {
+    failing('ECONNREFUSED')
+    assert.equal(await relayProblem('https://relay.example'), 'ECONNREFUSED')
+    tls.setDefaultCACertificates([])
+    failing('UNABLE_TO_GET_ISSUER_CERT_LOCALLY')
+    assert.equal(await relayProblem('https://relay.example'), null)
+    assert.ok(tls.getCACertificates('default').length >= tls.rootCertificates.length)
+  } finally { globalThis.fetch = real; tls.setDefaultCACertificates(before) }
 })
