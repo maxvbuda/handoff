@@ -5,6 +5,7 @@ import crypto from 'node:crypto'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import tls from 'node:tls'
 
 export const RELAY = process.env.CLAUDE_WATCH_NOTES_RELAY || 'https://ntfy.sh' // must match Relay.base in the watch app
 export const DIR = process.env.CLAUDE_WATCH_NOTES_DIR || path.join(os.homedir(), '.claude-watch-notes')
@@ -17,6 +18,30 @@ export const OWN_RELAY = path.join(DIR, 'relay.json')
 export const ownRelay = () => {
   if (process.env.CLAUDE_WATCH_NOTES_OWN_RELAY !== undefined) return process.env.CLAUDE_WATCH_NOTES_OWN_RELAY || null
   try { return JSON.parse(fs.readFileSync(OWN_RELAY, 'utf8')).url || null } catch { return null }
+}
+
+// fetch, for a Node whose list of trusted certificates is missing: Homebrew's Node reads OpenSSL's, and when that
+// file is gone every https request fails, so no relay seems to answer. Then trust the certificates built into Node
+// (and the system's) instead, and try again. Certificates are still checked.
+const NO_ISSUER = ['UNABLE_TO_GET_ISSUER_CERT_LOCALLY', 'UNABLE_TO_GET_ISSUER_CERT']
+let builtInCAs = false
+export async function fetch(url, opts) {
+  try { return await globalThis.fetch(url, opts) } catch (e) {
+    if (!NO_ISSUER.includes(e.cause?.code) || !tls.setDefaultCACertificates) throw e // needs Node 22.19 or 24.5
+    if (!builtInCAs) {
+      tls.setDefaultCACertificates([...new Set(['default', 'bundled', 'system', 'extra'].flatMap(t => tls.getCACertificates(t)))])
+      builtInCAs = true
+    }
+    return globalThis.fetch(url, opts)
+  }
+}
+
+// Why a relay doesn't answer its health check, or null if it does.
+export async function relayProblem(url) {
+  try {
+    const res = await fetch(`${url}/v1/health`, { signal: AbortSignal.timeout(10_000) })
+    return res.ok ? null : `HTTP ${res.status}`
+  } catch (e) { return e.cause?.code || e.message }
 }
 
 // AES-256-GCM in CryptoKit's "combined" layout: nonce(12) | ciphertext | tag(16), base64.

@@ -6,7 +6,7 @@
 //   handoff pair [CODE]       pair your watch (pick it from a list, or type the code it shows)
 //   handoff unpair            forget the watch this Mac is paired with
 //   handoff start [--name N] [args...]   start Claude Code listening for ideas
-//   handoff host [folder]     let the watch start chats in folder's projects (run headless here)
+//   handoff host [folder]     start your own relay, pair if needed, and let the watch start chats in folder's projects
 //   handoff host 1|2|3        the menu's choice up front: just host, also start a chat, or open one
 //   handoff host -r [chat]    open one of the host's chats here (--resume)
 //   handoff mail [address]    email Claude too, through the Mail app
@@ -16,7 +16,7 @@
 //   handoff done <id> <summary> [--suggestion S] [--image FILE]   mark a note done
 //   handoff extras [install|remove NAME]   optional Mac extras (extras/): screen, deskhand, cover, lidwake, whisper
 
-import { spawn, execFile, execFileSync } from 'node:child_process'
+import { spawn, spawnSync, execFile, execFileSync } from 'node:child_process'
 import crypto from 'node:crypto'
 import fs from 'node:fs'
 import os from 'node:os'
@@ -24,7 +24,7 @@ import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 import { MAC, WINDOWS, which, claudeCommand, stayAwakeMethod, findProcesses, keepAwake, openTerminalWindow } from './platform.mjs'
-import { CONFIG, DIR, NOTES, OWN_RELAY, alive, appendLog, keepRunning, readNotes, claimLost, currentClaim, flushOutbox, outboxCount, rotateLog, ownRelay, events, noteFile, open, readConfig, RESCUED, housekeeping, reclaim, runDueSchedules, saveNote, saveSchedules, seal, sendRecapIfDue, tryClaim, writeAtomic } from '../server/relay.mjs'
+import { CONFIG, DIR, NOTES, OWN_RELAY, RELAY, alive, appendLog, keepRunning, readNotes, claimLost, currentClaim, flushOutbox, outboxCount, rotateLog, ownRelay, events, fetch, relayProblem, noteFile, open, readConfig, RESCUED, housekeeping, reclaim, runDueSchedules, saveNote, saveSchedules, seal, sendRecapIfDue, tryClaim, writeAtomic } from '../server/relay.mjs'
 
 const SERVER = fileURLToPath(new URL('../server/handoff.mjs', import.meta.url))
 
@@ -282,7 +282,7 @@ if (cmd === 'start') {
   if (code) run(process.execPath, [SERVER, 'pair', code], { stdio: 'inherit' })
   else if (!process.stdin.isTTY) pairShowingCode()
   else {
-    const status = (await import('node:child_process')).spawnSync(process.execPath, [SERVER, 'pair', '--lobby'], { stdio: 'inherit' }).status
+    const status = spawnSync(process.execPath, [SERVER, 'pair', '--lobby'], { stdio: 'inherit' }).status
     if (status === 3) pairShowingCode()
     else process.exit(status ?? 1)
   }
@@ -298,11 +298,11 @@ if (cmd === 'start') {
 } else if (cmd === 'host' && (rest[0] === '--resume' || rest[0] === '-r')) {
   hostResume(rest.slice(1).join(' '))
 } else if (cmd === 'host' && /^[123]$/.test(rest[0] ?? '') && rest.length === 1 && !fs.existsSync(rest[0])) {
-  hostMenu(rest[0]) // the menu's choice given up front: handoff host 2
+  setImmediate(hostMenu, rest[0]) // the menu's choice given up front: handoff host 2
 } else if (cmd === 'host' && !rest.length && process.stdin.isTTY && process.stdout.isTTY) {
-  hostMenu()
+  setImmediate(hostMenu) // after the rest of this file has run, like relay below
 } else if (cmd === 'host') {
-  host(path.resolve(rest[0] || process.cwd()))
+  setImmediate(async () => { await getReady(); host(path.resolve(rest[0] || process.cwd())) })
 } else if (cmd === 'lab' && rest[0] === 'screen-control') { // the old name for `handoff extras install screen`
   screenControl(rest[1], rest[2])
 } else if (cmd === 'extras') {
@@ -330,7 +330,8 @@ if (cmd === 'start') {
   handoff start [args...]   Start Claude Code listening for ideas (extra args go to claude,
                             e.g. --continue to keep your last conversation)
     --name <name>           The chat's name on the watch (default: this folder's name)
-  handoff host [folder]     Let the watch start new chats: lists the projects in folder
+  handoff host [folder]     Everything in one go: starts your own relay, pairs your watch if it
+                            isn't, and lets the watch start new chats: lists the projects in folder
                             (default: this one) on the watch and opens a Terminal window
                             running handoff start in the one you pick. With no folder it
                             asks first: just host, or host and start or open a chat here
@@ -343,8 +344,8 @@ if (cmd === 'start') {
                             as a reply. Uses the Mail app; keep this running. Only that
                             one account is listened to, and it's remembered for next time
   handoff doctor            Check everything Handoff needs here, and say how to fix what isn't right
-  handoff relay setup       Use your own relay instead of ntfy.sh (no daily limit): runs it on
-                            this Mac and puts it on the internet with zrok (free account)
+  handoff relay setup       Use your own relay instead of ntfy.sh (no daily limit), without hosting:
+                            runs it here and puts it on the internet with zrok (free account)
   handoff relay status      Check that your own relay answers
   handoff relay off         Go back to ntfy.sh
   handoff inbox             Print the notes that aren't done yet (/handoff:inbox runs it)
@@ -480,8 +481,9 @@ async function hostMenu(choice) {
     try { answer = (await rl.question('1, 2 or 3? [1] ')).trim() || '1' } catch { process.exit(0) } // Ctrl+D
     rl.close()
   }
+  if (!['1', '2', '3'].includes(answer)) { console.error('Pick 1, 2 or 3.'); process.exit(1) }
+  await getReady()
   if (answer === '1') return host(process.cwd())
-  if (answer !== '2' && answer !== '3') { console.error('Pick 1, 2 or 3.'); process.exit(1) }
   const self = fileURLToPath(import.meta.url)
   let others = []
   others = findProcesses('node .*handoff(\\.mjs)? host')
@@ -1017,6 +1019,10 @@ const RELAY_DIR = path.join(DIR, 'relay')
 const AGENTS = { relay: 'dev.maxbuda.handoff.relay', share: 'dev.maxbuda.handoff.zrok' }
 const plistFor = label => path.join(os.homedir(), 'Library/LaunchAgents', `${label}.plist`)
 const readRelaySettings = () => { try { return JSON.parse(fs.readFileSync(OWN_RELAY, 'utf8')) } catch { return {} } }
+const saveRelaySettings = extra => {
+  fs.mkdirSync(DIR, { recursive: true, mode: 0o700 })
+  writeAtomic(OWN_RELAY, JSON.stringify({ ...readRelaySettings(), ...extra }, null, 2), 0o600)
+}
 
 function zrok() {
   // zrok 2 is `zrok2` from zrok's own installer and `zrok` from Homebrew.
@@ -1028,9 +1034,7 @@ function zrok() {
   return null
 }
 
-async function healthy(url) {
-  try { return (await fetch(`${url}/v1/health`, { signal: AbortSignal.timeout(10_000) })).ok } catch { return false }
-}
+const healthy = async url => !await relayProblem(url)
 
 // A login item that runs `args` and runs it again whenever it stops (at most every `every` seconds);
 // output goes to `logFile`. macOS: a launchd agent. Linux: a systemd user service. Windows: a hidden
@@ -1218,37 +1222,75 @@ async function relay(sub, arg) {
   }
   if (sub === 'off') {
     for (const label of Object.values(AGENTS)) stopAgent(label)
-    fs.rmSync(OWN_RELAY, { force: true })
+    // Remembered, so `handoff host` doesn't set it up again. The name stays ours on zrok, for next time.
+    saveRelaySettings({ url: undefined, off: true })
     console.log('Your own relay is off. To go back to ntfy.sh, pair again: on the watch, Settings, Unpair; then open Hand-Off and run handoff pair CODE')
     return
   }
   if (sub !== 'setup') { console.error('Usage: handoff relay [setup|status|off]'); process.exit(1) }
 
-  const z = zrok()
-  if (!z) {
-    console.error('zrok isn\'t installed. It gives your relay a fixed web address, for free. Install it with:\n  ' +
-      (MAC ? 'brew install zrok' : 'see https://docs.zrok.io/docs/guides/install/') + '\nthen run handoff relay setup again.')
-    process.exit(1)
-  }
-  try { execFileSync(z, ['overview'], { stdio: 'ignore' }) } catch {
-    console.error('zrok needs a free account first:\n' +
-      '  1. Sign up at https://myzrok.io and open the zrok console there.\n' +
-      `  2. Copy your account token and run: ${path.basename(z)} enable YOUR_TOKEN\n` +
-      '  3. Run handoff relay setup again.')
-    process.exit(1)
-  }
+  try { await setupRelay() } catch (e) { console.error(e.message); process.exit(1) }
+  if (watchUsesRelay()) console.log('Your watch is paired through it.')
+  else console.log('Now move your watch to it: on the watch, Settings, Unpair. Then open Hand-Off and run: handoff pair CODE\n' +
+    '(Pairing starts on ntfy.sh, so it needs ntfy.sh to let one message through. After that, nothing uses ntfy.sh.)')
+}
 
-  // A fixed name on zrok's public frontend, so the address stays the same after restarts.
-  fs.mkdirSync(RELAY_DIR, { recursive: true, mode: 0o700 })
-  const name = settings.name || `handoff-${crypto.randomBytes(5).toString('hex')}`
-  if (!settings.name) {
-    try { execFileSync(z, ['create', 'name', name], { stdio: ['ignore', 'pipe', 'pipe'] }) } catch (e) {
-      console.error(`zrok couldn't create the name ${name}: ${String(e.stderr || e.message).trim()}`)
-      process.exit(1)
+const watchUsesRelay = () => { const url = ownRelay(); return !!url && !!readConfig()?.topicURL?.startsWith(url + '/') }
+// Someone is here to answer. (Tests answer through a pipe.)
+const atTerminal = () => (process.stdin.isTTY && process.stdout.isTTY) || process.env.CLAUDE_WATCH_NOTES_ASK === '1'
+async function ask(question) {
+  const { createInterface } = await import('node:readline/promises')
+  const rl = createInterface({ input: process.stdin, output: process.stdout })
+  rl.on('SIGINT', () => process.exit(130))
+  const closed = new Promise(resolve => rl.once('close', () => resolve(null))) // Ctrl+D: no answer
+  try { return await Promise.race([rl.question(question).then(a => a.trim()), closed]) } finally { rl.close() }
+}
+const yes = answer => answer !== null && !/^n/i.test(answer)
+
+// zrok, installed and signed in, or an Error saying how to do what's missing. At a terminal it does it itself:
+// Homebrew installs zrok, and it asks for the account token (only you can sign up for the account).
+async function zrokReady() {
+  let z = zrok()
+  if (!z && atTerminal() && MAC && brewPath()) {
+    console.log('Installing zrok with Homebrew…')
+    try { execFileSync(brewPath(), ['install', 'zrok'], { stdio: 'inherit' }) } catch {}
+    z = zrok()
+  }
+  if (!z) throw new Error('zrok isn\'t installed. It gives your relay a fixed web address, for free. Install it with:\n  ' +
+    (MAC ? 'brew install zrok' : 'see https://docs.zrok.io/docs/guides/install/') + '\nthen run handoff relay setup.')
+  const signedIn = () => { try { execFileSync(z, ['overview'], { stdio: 'ignore', windowsHide: true }); return true } catch { return false } }
+  if (signedIn()) return z
+  if (atTerminal()) {
+    console.log('\nzrok needs a free account, once: sign up at https://myzrok.io, open the zrok console there and copy your account token.')
+    for (let i = 0; i < 3; i++) {
+      const token = await ask('Paste the token here (Return to skip): ')
+      if (!token) break
+      try { execFileSync(z, ['enable', '--headless', '--', token], { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true }) } catch (e) {
+        // Not e.message: it has the command line, and so the token, in it.
+        console.error(`zrok didn't take that token: ${String(e.stderr || e.stdout || e.code || '').trim()}`)
+      }
+      if (signedIn()) return z
     }
   }
-  const save = extra => writeAtomic(OWN_RELAY, JSON.stringify({ ...readRelaySettings(), port: RELAY_PORT, name, ...extra }, null, 2), 0o600)
-  save({})
+  throw new Error('zrok needs a free account first:\n' +
+    '  1. Sign up at https://myzrok.io and open the zrok console there.\n' +
+    `  2. Copy your account token and run: ${path.basename(z)} enable YOUR_TOKEN\n` +
+    '  3. Run handoff relay setup.')
+}
+
+// Starts your own relay and puts it on the internet; returns its address, or throws an Error to show.
+async function setupRelay() {
+  const z = await zrokReady()
+  // A fixed name on zrok's public frontend, so the address stays the same after restarts.
+  fs.mkdirSync(RELAY_DIR, { recursive: true, mode: 0o700 })
+  let { name } = readRelaySettings()
+  if (!name) {
+    name = `handoff-${crypto.randomBytes(5).toString('hex')}`
+    try { execFileSync(z, ['create', 'name', name], { stdio: ['ignore', 'pipe', 'pipe'] }) } catch (e) {
+      throw new Error(`zrok couldn't create the name ${name}: ${String(e.stderr || e.message).trim()}`)
+    }
+  }
+  saveRelaySettings({ port: RELAY_PORT, name, off: undefined, watchStays: undefined })
 
   startAgent(AGENTS.relay, [process.execPath, fileURLToPath(import.meta.url), 'relay'], path.join(RELAY_DIR, 'relay.log'))
   const log = path.join(RELAY_DIR, 'zrok.log')
@@ -1264,21 +1306,66 @@ async function relay(sub, arg) {
     const host = new RegExp(`\\b${name}(?:\\.[a-z0-9-]+)+`, 'i').exec(fs.readFileSync(log, 'utf8'))?.[0]
     if (host) url = `https://${host}`
   }
-  if (!url) {
-    console.error(`zrok didn't say its address within a minute. What it said is in ${log}. Run handoff relay setup again to retry.`)
-    process.exit(1)
-  }
+  if (!url) throw new Error(`zrok didn't say its address within a minute. What it said is in ${log}. Run handoff relay setup to retry.`)
   url = url.toLowerCase()
-  save({ url })
-  let ok = false
-  for (let i = 0; i < 12 && !ok; i++) { ok = await healthy(url); if (!ok) await new Promise(r => setTimeout(r, 5000)) }
-  if (!ok) {
-    console.error(`\n${url} doesn't answer yet. Check again in a minute with: handoff relay status`)
-    process.exit(1)
+  saveRelaySettings({ url })
+  let problem
+  for (let i = 0; i < 12; i++) {
+    problem = await relayProblem(url)
+    if (!problem) { console.log(`\nYour relay works: ${url}`); return url }
+    await new Promise(r => setTimeout(r, 5000))
   }
-  console.log(`\nYour relay works: ${url}\n` +
-    'Now move your watch to it: on the watch, Settings, Unpair. Then open Hand-Off and run: handoff pair CODE\n' +
-    '(Pairing starts on ntfy.sh, so it needs ntfy.sh to let one message through. After that, nothing uses ntfy.sh.)')
+  throw new Error(`\n${url} doesn't answer yet (${problem}). Check again in a minute with: handoff relay status`)
+}
+
+// What `handoff host` needs first: your own relay running and the watch paired, so hosting is one command. Only
+// asks for what's missing, and remembers a no. Whatever goes wrong with the relay, it hosts anyway, through
+// ntfy.sh. With nobody at a terminal (the background host, scripts) it changes nothing.
+async function getReady() {
+  if (!atTerminal()) return
+  const settings = readRelaySettings()
+  let relayUp = false
+  if (ownRelay()) {
+    relayUp = await healthy(`http://127.0.0.1:${settings.port || RELAY_PORT}`) && await healthy(ownRelay())
+    if (!relayUp && !await healthy(RELAY)) console.log('The internet can\'t be reached right now. Hosting anyway: it connects when it can.\n')
+    else if (!relayUp) {
+      console.log('Your relay isn\'t answering. Starting it again…')
+      relayUp = await tryRelay()
+    }
+  } else if (!settings.off) {
+    // Nothing to ask once zrok is installed and signed in, or when a setup was started before.
+    let signedIn = !!settings.name
+    if (!signedIn) try { const z = zrok(); if (z) { execFileSync(z, ['overview'], { stdio: 'ignore', windowsHide: true }); signedIn = true } } catch {}
+    if (signedIn || yes(await ask('Run your own relay on this computer? No daily message limit; needs a free zrok account. [Y/n] '))) relayUp = await tryRelay()
+    else {
+      saveRelaySettings({ off: true })
+      console.log('Using ntfy.sh. To change that later: handoff relay setup\n')
+    }
+  }
+
+  if (!readConfig()) pairHere()
+  else if (relayUp && !watchUsesRelay() && !readRelaySettings().watchStays) {
+    if (yes(await ask('Your watch isn\'t using your own relay yet. Pair it again to move it? [Y/n] '))) {
+      console.log('\n  On the watch, tap Settings, then Unpair, so it shows a new code.')
+      // A watch too old to move pairs through ntfy.sh again: don't ask every time.
+      if (pairHere() && !watchUsesRelay()) saveRelaySettings({ watchStays: true })
+    } else saveRelaySettings({ watchStays: true })
+  }
+}
+async function tryRelay() {
+  try { await setupRelay(); return true } catch (e) {
+    console.error(`${e.message}\n\nHosting without it for now.\n`)
+    return false
+  }
+}
+// `handoff pair`, on the way to hosting. True if it paired; Ctrl+C there stops the host too.
+function pairHere() {
+  const env = { ...process.env, CLAUDE_WATCH_NOTES_HOSTING: '1' }
+  const pair = (...args) => spawnSync(process.execPath, [SERVER, 'pair', ...args], { stdio: 'inherit', env })
+  let r = pair('--lobby')
+  if (r.status === 3) r = pair() // Return: show a code to type on the watch instead (Hand-Off 1.0)
+  if (r.status === 130 || r.signal === 'SIGINT') process.exit(130)
+  return r.status === 0
 }
 
 // The screen-control extra (extras/screen): lets the chats this command opens see the screen and use
@@ -1614,7 +1701,6 @@ async function doctor() {
   const ok = (what, detail = '') => console.log(`  ✓ ${what}${detail ? `: ${detail}` : ''}`)
   const warn = (what, detail) => console.log(`  ! ${what}: ${detail}`)
   const fail = (what, detail, fix) => { bad++; console.log(`  ✗ ${what}: ${detail}${fix ? `\n      fix: ${fix}` : ''}`) }
-  const health = async url => { try { return (await fetch(url, { signal: AbortSignal.timeout(10_000) })).ok } catch { return false } }
   console.log(`Handoff on ${os.type()} ${os.release()} (${process.platform}), Node ${process.versions.node}\n`)
 
   if (Number(process.versions.node.split('.')[0]) >= 20) ok('Node.js', process.versions.node)
@@ -1633,8 +1719,9 @@ async function doctor() {
   else fail('Paired with a watch', cfg ? 'the pairing file is damaged' : 'not paired yet', 'open Hand-Off on the watch and run: handoff pair')
   if (paired) {
     const base = new URL(cfg.topicURL).origin
-    if (await health(`${base}/v1/health`)) ok('Relay reachable', base)
-    else fail('Relay reachable', `${base} doesn't answer`, ownRelay() ? 'run: handoff relay status' : 'check this computer\'s internet connection')
+    const problem = await relayProblem(base)
+    if (!problem) ok('Relay reachable', base)
+    else fail('Relay reachable', `${base} doesn't answer (${problem})`, ownRelay() ? 'run: handoff relay status' : 'check this computer\'s internet connection')
   }
 
   const [claude, ...pre] = claudeCommand()
@@ -1652,9 +1739,10 @@ async function doctor() {
   const own = ownRelay()
   if (own) {
     const s = readRelaySettings()
-    const local = await health(`http://127.0.0.1:${s.port || RELAY_PORT}/v1/health`)
-    if (local && await health(`${own}/v1/health`)) ok('Your own relay', own)
-    else fail('Your own relay', `${own} is ${local ? 'running here but not reachable from the internet' : 'not running here'}`, 'run: handoff relay setup')
+    const local = await healthy(`http://127.0.0.1:${s.port || RELAY_PORT}`)
+    const problem = local && await relayProblem(own)
+    if (local && !problem) ok('Your own relay', own)
+    else fail('Your own relay', `${own} is ${local ? `running here but not reachable from the internet (${problem})` : 'not running here'}`, 'run: handoff relay setup')
   }
 
   const waiting = outboxCount()

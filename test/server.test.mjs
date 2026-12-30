@@ -1321,6 +1321,86 @@ describe('pair command', () => {
     assert.match(run.out, /didn't answer, so this pairing uses ntfy.sh/)
   })
 
+  // `handoff host` with someone at the terminal (their answers come through a pipe here). A stand-in zrok2 comes
+  // first on PATH: signed in once `enable` got the token "good-token", and it can't create names, so setup stops there.
+  const CLI = fileURLToPath(new URL('../cli/handoff.mjs', import.meta.url))
+  function runHost(dir, env = {}) {
+    const bin = tmpDir(), root = tmpDir()
+    fs.writeFileSync(path.join(bin, 'zrok2'), `#!/bin/sh
+case "$1" in
+  version) ;;
+  overview) [ -f "${bin}/enabled" ] ;;
+  enable) for t; do :; done; [ "$t" = good-token ] && touch "${bin}/enabled" || { echo "bad token" >&2; exit 1; } ;;
+  *) echo "no names left" >&2; exit 1 ;;
+esac
+`, { mode: 0o755 })
+    const p = spawn(process.execPath, [CLI, 'host', root], {
+      env: { ...process.env, PATH: `${bin}${path.delimiter}${process.env.PATH}`, CLAUDE_WATCH_NOTES_DIR: dir, CLAUDE_WATCH_NOTES_RELAY: mock.url,
+        CLAUDE_WATCH_NOTES_ASK: '1', CLAUDE_WATCH_NOTES_HOST_DRYRUN: '1', CLAUDE_WATCH_NOTES_LOBBY_IP: '192.0.2.7', ...env },
+    })
+    spawned.add(p)
+    let out = ''
+    p.stdout.on('data', d => { out += d }); p.stderr.on('data', d => { out += d })
+    const saw = async re => {
+      for (let i = 0; i < 400 && !re.test(out); i++) await sleep(25)
+      assert.match(out, re)
+    }
+    return { p, saw, get out() { return out }, async answer(re, text) { await saw(re); p.stdin.write(text + '\n') } }
+  }
+  const relaySettings = dir => JSON.parse(fs.readFileSync(path.join(dir, 'relay.json'), 'utf8'))
+
+  test('handoff host with no pairing pairs first, through your own relay, then hosts', async () => {
+    const own = await startRelay({ dir: tmpDir() })
+    try {
+      const dir = tmpDir(), c = code()
+      fs.writeFileSync(path.join(dir, 'relay.json'), JSON.stringify({ port: Number(new URL(own.url).port), name: 'handoff-x', url: own.url }))
+      const watch = watchPair(c, { moves: true })
+      const h = runHost(dir)
+      await h.answer(/Number or code/, c)
+      const w = await watch
+      assert.equal(w?.ack.relay, own.url)
+      await h.saw(/Handoff host: the watch can start chats/)
+      assert.match(h.out, /Paired, through your own relay/)
+      assert.doesNotMatch(h.out, /Next: handoff start|\[Y\/n\]|Not paired yet/)
+      h.p.kill()
+    } finally { await own.close() }
+  })
+
+  test('handoff host: a no to the relay or to moving the watch is remembered', { skip: WIN && 'the stand-in zrok is a shell script' }, async () => {
+    const dir = tmpDir(); pairDir(dir)
+    let h = runHost(dir)
+    await h.answer(/Run your own relay.*\[Y\/n\]/, 'n')
+    await h.saw(/Handoff host: the watch can start chats/); h.p.kill()
+    assert.deepEqual(relaySettings(dir), { off: true })
+    h = runHost(dir)
+    await h.saw(/Handoff host: the watch can start chats/); h.p.kill()
+    assert.doesNotMatch(h.out, /\[Y\/n\]/)
+
+    const own = await startRelay({ dir: tmpDir() })
+    try {
+      fs.writeFileSync(path.join(dir, 'relay.json'), JSON.stringify({ port: Number(new URL(own.url).port), name: 'handoff-x', url: own.url }))
+      h = runHost(dir)
+      await h.answer(/Pair it again to move it\? \[Y\/n\]/, 'n')
+      await h.saw(/Handoff host: the watch can start chats/); h.p.kill()
+      assert.equal(relaySettings(dir).watchStays, true)
+      h = runHost(dir)
+      await h.saw(/Handoff host: the watch can start chats/); h.p.kill()
+      assert.doesNotMatch(h.out, /\[Y\/n\]/)
+    } finally { await own.close() }
+  })
+
+  test('handoff host asks for the zrok token, and hosts anyway when the relay can\'t be set up', { skip: WIN && 'the stand-in zrok is a shell script' }, async () => {
+    const dir = tmpDir(); pairDir(dir)
+    const h = runHost(dir)
+    await h.answer(/Run your own relay.*\[Y\/n\]/, '')
+    await h.answer(/Paste the token here/, 'wrong-token')
+    await h.saw(/didn't take that token: bad token/)
+    assert.doesNotMatch(h.out, /wrong-token/)
+    await h.answer(/bad token[^]*Paste the token here/, 'good-token')
+    await h.saw(/couldn't create the name.*no names left[^]*Hosting without it for now[^]*Handoff host: the watch can start chats/)
+    h.p.kill()
+  })
+
   test('the watch posting before the Mac starts listening still pairs', async () => {
     const dir = tmpDir(); const c = code()
     const watch = watchPair(c)

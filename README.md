@@ -46,7 +46,7 @@ Ideas arrive in the session within seconds. Only sessions opened with `handoff s
 
 **Several chats:** run `handoff start` in as many projects as you like. Each one shows up on the watch by its folder name, or by a name you choose with `handoff start --name "Website"`. Pick one in the **To** row at the top of the app, and your notes go only to that chat. **Any chat** lets whichever one is open take it. A note for a chat that's closed waits until it opens again.
 
-**New chats from the watch:** run `handoff host ~/GitHub` (or any folder of projects) and leave it running. The watch then shows **New chat**, a browser for the folders inside it. Tap into any folder, then choose **Start chat here**, or type a name under **New folder…** to make a folder there and start in it. Then name the chat (it starts as the folder's name) and tap **Start chat**. The new chat is selected on the watch, so the next note goes straight to it. Only folders inside the one you gave can be opened (no `..` or symlinks out), and `node_modules` and hidden folders aren't listed.
+**New chats from the watch:** run `handoff host ~/GitHub` (or any folder of projects) and leave it running. If your watch isn't paired yet, it pairs it first, and it can set up [your own relay](#your-own-relay-optional) too. The watch then shows **New chat**, a browser for the folders inside it. Tap into any folder, then choose **Start chat here**, or type a name under **New folder…** to make a folder there and start in it. Then name the chat (it starts as the folder's name) and tap **Start chat**. The new chat is selected on the watch, so the next note goes straight to it. Only folders inside the one you gave can be opened (no `..` or symlinks out), and `node_modules` and hidden folders aren't listed.
 
 Chats started from the watch run **headless** inside `handoff host`: each note runs `claude -p --permission-mode auto` in that folder, continuing the same Claude Code session, one note at a time. There's no channel, so there's no development-channel warning to click, and nothing runs while the chat is idle. A Terminal window shows each chat's log live. To open the conversation as a normal Claude Code window, choose that chat in **To** and tap **Open on computer** on the watch: a Terminal window opens on the Mac running `claude --resume` for it. Or run the `claude --resume …` command the host prints for that chat. (A chat that hasn't had a note yet opens as a new conversation in its folder.) Keep `handoff host` running while you're away: it is what starts those Claude runs, without anyone at the Mac to approve them.
 
@@ -85,7 +85,7 @@ The watch app is the same, and the `handoff` command runs on Linux and Windows t
   command to run instead.
 - **Open on computer** for a `handoff start` chat brings its window to the front: the console or Windows Terminal
   on Windows, and on Linux the terminal's window with X11 and `xdotool` installed (Wayland doesn't allow it).
-- **Your own relay:** `handoff relay setup` works the same (install [zrok](https://docs.zrok.io/docs/guides/install/)
+- **Your own relay:** `handoff host` and `handoff relay setup` work the same (install [zrok](https://docs.zrok.io/docs/guides/install/)
   first). It runs as a systemd user service on Linux (to keep it up while you're logged out: `loginctl enable-linger`),
   and on Windows as a hidden program started at login.
 - **Transcribing recordings:** install `ffmpeg` and whisper.cpp's `whisper-cli` so they're on your PATH (on Windows:
@@ -128,20 +128,19 @@ You don't need this. Out of the box, the watch and your Mac talk through [ntfy.s
 ntfy.sh does have limits: 250 messages a day for each internet connection, and files up to 2 MB. If your home connection uses up its messages, the watch says the relay is busy until the next day, and GIFs bigger than about 1 MB can't get through. If you hit those, run Handoff's own relay on your Mac instead:
 
 ```sh
-brew install zrok       # an open-source tunnel (zrok 2; its own docs call the command zrok2)
-# sign up free at https://myzrok.io, open the zrok console, and copy your account token, then:
-zrok enable YOUR_TOKEN
-handoff relay setup
+handoff host ~/GitHub     # or just: handoff host
 ```
 
-Setup starts the relay on your Mac (and again at every login), and zrok gives it a fixed https address like `https://handoff-1a2b3c4d5e.shares.zrok.io`, so the watch reaches it from anywhere, on Wi-Fi or cellular. zrok's free plan allows 5 GB a day, far more than Handoff uses. Then pair again: on the watch, **Settings → Unpair**, open Hand-Off and run `handoff pair CODE`. Pairing still starts on ntfy.sh (one message each way); after that nothing uses ntfy.sh.
+That's all of it. The first time, `handoff host` asks whether you want your own relay, installs zrok with Homebrew if it's missing, and asks for the account token of your free [zrok](https://myzrok.io) account (an open-source tunnel). Then it starts the relay, pairs your watch, and hosts. After that it goes straight to hosting, starting the relay again if it stopped. If you say no, it stays on ntfy.sh and doesn't ask again. If the relay can't be set up, it says why and hosts through ntfy.sh.
+
+The relay runs on your Mac (and starts again at every login), and zrok gives it a fixed https address like `https://handoff-1a2b3c4d5e.shares.zrok.io`, so the watch reaches it from anywhere, on Wi-Fi or cellular. zrok's free plan allows 5 GB a day, far more than Handoff uses. A watch that was already paired has to pair again to move: `handoff host` offers it (on the watch, tap **Settings → Unpair** to get a new code). Pairing still starts on ntfy.sh (one message each way); after that nothing uses ntfy.sh.
 
 - **Only your watch uses it.** Your relay is yours: other people's Handoff keeps using ntfy.sh, or their own relay if they set one up.
-- **Without zrok,** `handoff relay setup` just tells you how to install it, and nothing changes: you stay on ntfy.sh.
+- **Without hosting:** `handoff relay setup` sets up only the relay, for `handoff start`. Then pair again with `handoff pair`.
 - **Older watch apps** (before Hand-Off 1.3) can't move, so they stay on ntfy.sh even after you set it up.
 - **Private, like ntfy.sh:** the relay only ever sees encrypted messages, and only accepts Handoff's. It keeps them for 12 hours in `~/.claude-watch-notes/relay`.
 - **Your Mac has to be on.** While it's off or asleep the watch can't send notes, but no Claude session could work on them then anyway. A MacBook sleeps when you close the lid, even while `handoff start` runs; keep it open, or use [LidWake](https://github.com/aaryanbindage/Lidwake) (`lidwake start -b --max 0`, with no time limit), which `handoff start` suggests when it's installed.
-- `handoff relay status` checks it, and `handoff relay off` goes back to ntfy.sh (pair again afterwards).
+- `handoff relay status` checks it, and `handoff relay off` goes back to ntfy.sh (pair again afterwards; `handoff host` won't set it up again).
 
 ## Notes
 
